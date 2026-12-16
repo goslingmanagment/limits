@@ -1,6 +1,8 @@
 import base64
 import contextlib
+import fcntl
 import json
+import multiprocessing
 import os
 import subprocess
 import tempfile
@@ -475,6 +477,27 @@ MILLION = 1_000_000
 OPUS_OUT = 20.0  # dollars per million output tokens of Opus 5.5
 
 
+def save_window(data_home, row, contended):
+    """Keep the first writer at replace until the other process actually meets the lock."""
+    os.environ["XDG_DATA_HOME"] = data_home
+    flock, replace = fcntl.flock, os.replace
+
+    def lock(fd, operation):
+        try:
+            flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError:
+            contended.set()
+            flock(fd, operation)
+
+    def publish(source, target):
+        if not contended.wait(10):
+            raise TimeoutError("no second writer waiting for the lock")
+        replace(source, target)
+
+    with patch.object(fcntl, "flock", lock), patch.object(os, "replace", publish):
+        worth.keep_closed([row], row["resets_at"] + 1, 0)
+
+
 class Statistics(unittest.TestCase):
     NOW = datetime(2026, 10, 3, 12, 0, tzinfo=timezone.utc)
 
@@ -655,6 +678,180 @@ class Statistics(unittest.TestCase):
             self.assertEqual([(r["window"], r["archived"], round(r["full"]["usd"])) for r in result["rows"]],
                              [("5h", True, 200)])
         self.assertEqual(later["data"]["archived"], 1)
+
+    def saved_windows(self):
+        return [json.loads(line) for line in worth.windows_path().read_text(encoding="utf-8").splitlines()]
+
+    def test_closed_windows_survive_rebuilding_with_one_or_no_transcripts(self):
+        now, hour = self.NOW, timedelta(hours=1)
+        with contextlib.ExitStack() as stack:
+            home = self.home(stack)
+            (home / ".claude-swap-backup/claude-swap.log").write_text(
+                log_line(now - 100 * hour, "Added account 1: a@example.com (org: org-a)"))
+            for hours in (50, 20):
+                at = now - hours * hour
+                transcript = reply(at, output=hours * MILLION, msg=str(hours)) + hit(at + hour, "five_hour", at + 4 * hour)
+                (home / f".claude/projects/p/{hours}.jsonl").write_text(transcript)
+            first = worth.measure([], now.timestamp())
+            expected = [dict(row, v=worth.METHOD) for row in first["rows"]]
+            self.assertEqual([round(row["spent"]["usd"]) for row in expected], [1000, 400])
+            for count in (1, 0):
+                # Each run gets a new index and fewer transcripts, but the same log and windows.
+                config = home / f"config-{count}"
+                (config / "projects").mkdir(parents=True)
+                if count:
+                    (config / "projects/20.jsonl").write_bytes((home / ".claude/projects/p/20.jsonl").read_bytes())
+                with patch.dict(os.environ, XDG_CACHE_HOME=str(home / f"cache-{count}"), CLAUDE_CONFIG_DIR=str(config)):
+                    result = worth.measure([], (now + hour).timestamp())
+                self.assertEqual(result["data"]["indexed"]["replies"], count)
+                self.assertEqual(result["data"]["archived"], 0)
+                self.assertEqual([dict(row, v=worth.METHOD) for row in result["rows"]], expected)
+                self.assertEqual(self.saved_windows(), expected)
+
+    def closed_window(self, observed=100, guessed=0):
+        usd = observed + guessed
+        spent = dict(usd=usd, usd_guessed=guessed, usd_read=0, usd_alone=0, usd_edge=0, t_in=0, t_read=0, t_write=0,
+                     t_out=usd * 50_000, guessed=guessed * 50_000, models={"claude-opus-5-5": usd})
+        full = dict(usd=usd, low=usd, high=usd, no_read_usd=usd, tokens=spent["t_out"], rough=False)
+        return dict(self.ROW, segment=1, of=1, from_kind="reset", current=False, method="упор", points=100, pct=100,
+                    spent=spent, full=full, flags=[], **{"from": self.ROW["resets_at"] - worth.WEEK})
+
+    def test_closed_windows_compare_observed_spend_and_keep_exact_hits(self):
+        with contextlib.ExitStack() as stack:
+            self.home(stack)
+            now = self.NOW.timestamp()
+            row = self.closed_window(100, 20)
+            worth.keep_closed([row], now, 0)
+            for worse in (dict(row, full=None), self.closed_window(99, 50), dict(row, method="уровень")):
+                self.assertEqual(worth.keep_closed([worse], now, 0), [dict(row, v=worth.METHOD)])
+                self.assertEqual(self.saved_windows(), [dict(row, v=worth.METHOD)])
+            for better in (self.closed_window(100, 5), dict(self.closed_window(100, 5), plan="Max 5x"),
+                           self.closed_window(101)):
+                self.assertEqual(worth.keep_closed([better], now, 0), [better])
+                self.assertEqual(self.saved_windows(), [dict(better, v=worth.METHOD)])
+            self.assertNotIn("v", row)
+
+    def test_open_and_incomplete_windows_stay_visible_without_replacing_saved_history(self):
+        with contextlib.ExitStack() as stack:
+            self.home(stack)
+            row = self.closed_window()
+            now = row["resets_at"]
+            incomplete = dict(row, resets_at=now - 1, full=None)
+            current = dict(row, resets_at=now + 1, current=True)
+            self.assertEqual(worth.keep_closed([current, row, incomplete], now, 0), [incomplete, row, current])
+            self.assertFalse(worth.windows_path().exists())
+            # A process with a later clock has already saved this window.
+            worth.keep_closed([row], now + 1, 0)
+            fresh = dict(row, full=None)
+            other = dict(row, resets_at=now - 1)
+            self.assertEqual(worth.keep_closed([fresh, other], now, 0), [other, fresh])
+            self.assertEqual(self.saved_windows(), [dict(r, v=worth.METHOD) for r in (other, row)])
+
+    def test_closed_windows_merge_matching_segments_but_never_mix_partitions(self):
+        with contextlib.ExitStack() as stack:
+            self.home(stack)
+            now = self.NOW.timestamp()
+            whole = self.closed_window()
+            restart = whole["from"] + 86400
+            first = dict(self.closed_window(60), of=2, until=restart - 60)
+            second = dict(self.closed_window(40), of=2, segment=2, from_kind="restart", **{"from": restart})
+            saved = dict(whole, v=worth.METHOD)
+            worth.keep_closed([whole], now, 0)
+            for split in ([first], [first, dict(second, full=None)], [first, dict(second, **{"from": restart - 120})],
+                          [first, dict(second, spent=dict(second["spent"], usd=45, usd_guessed=10))]):
+                self.assertEqual(worth.keep_closed(split, now, 0), [saved])
+                self.assertEqual(self.saved_windows(), [saved])
+            self.assertEqual(worth.keep_closed([second, first], now, 0), [first, second])
+            parts = [dict(r, v=worth.METHOD) for r in (first, second)]
+            self.assertEqual(self.saved_windows(), parts)
+            for changed in ([self.closed_window(150)], [first, dict(second, **{"from": restart + 60})],
+                            [first, dict(second, from_kind="reset")]):
+                self.assertEqual(worth.keep_closed(changed, now, 0), parts)
+                self.assertEqual(self.saved_windows(), parts)
+            updated = dict(first, plan="Max 5x")
+            for partial in ([updated], [updated, dict(second, full=None)]):
+                self.assertEqual(worth.keep_closed(partial, now, 0), [updated, parts[1]])
+                self.assertEqual(self.saved_windows(), [dict(updated, v=worth.METHOD), parts[1]])
+
+    def test_saved_windows_keep_versions_and_only_older_windows_are_archived(self):
+        with contextlib.ExitStack() as stack:
+            self.home(stack)
+            now = self.NOW.timestamp()
+            old = dict(self.closed_window(), v=0, current=True, flags=["метка"])
+            old["spent"].pop("usd_guessed")
+            other = dict(self.closed_window(), email="bob@example.com")
+            path = worth.windows_path()
+            path.parent.mkdir(parents=True)
+            path.write_text("".join(json.dumps(r) + "\n" for r in (other, old, old)))
+            horizon = old["resets_at"] - worth.WEEK
+            for offset in (0, 1, 0):
+                rows = worth.keep_closed([self.closed_window(99)], now, horizon + offset)
+                self.assertEqual([r["email"] for r in rows], [old["email"], other["email"]])
+                self.assertEqual([r["flags"] for r in rows], [["метка", "прежний метод"], ["прежний метод"]])
+                self.assertTrue(all(not r["current"] and bool(r.get("archived")) == bool(offset) for r in rows))
+                self.assertEqual(len(json.loads(stats.as_json(dict(rows=rows, data=self.DATA)))["rows"]), 2)
+                kept = self.saved_windows()
+                self.assertEqual([r.get("v") for r in kept], [0, None])
+                self.assertFalse(any("archived" in r for r in kept))
+            self.assertIn("упор", path.read_text(encoding="utf-8"))
+
+    def test_concurrent_window_writers_serialize_the_whole_merge(self):
+        with contextlib.ExitStack() as stack:
+            home = self.home(stack)
+            ctx = multiprocessing.get_context("spawn")
+            contended = ctx.Event()
+            rows = [self.closed_window(), dict(self.closed_window(), window="Fable")]
+            writers = [ctx.Process(target=save_window, args=(str(home / "data"), row, contended)) for row in rows]
+            try:
+                for writer in writers:
+                    writer.start()
+                for writer in writers:
+                    writer.join(15)
+                    self.assertEqual(writer.exitcode, 0)
+            finally:
+                for writer in writers:
+                    if writer.is_alive():
+                        writer.terminate()
+                        writer.join(5)
+            self.assertTrue(contended.is_set())
+            self.assertEqual(self.saved_windows(), [dict(r, v=worth.METHOD) for r in rows])
+            path = worth.windows_path()
+            for file in (path, path.with_suffix(".jsonl.lock")):
+                self.assertEqual(file.stat().st_mode & 0o777, 0o600)
+
+    def test_failed_window_updates_leave_history_untouched_and_unlock(self):
+        with contextlib.ExitStack() as stack:
+            self.home(stack)
+            now = self.NOW.timestamp()
+            row, new = self.closed_window(), self.closed_window(200)
+            worth.keep_closed([row], now, 0)
+            path = worth.windows_path()
+            lock = path.with_suffix(".jsonl.lock")
+            inode = lock.stat().st_ino
+            original = path.read_bytes()
+            unrelated = path.parent / ".other.tmp"
+            unrelated.touch()
+            mixed = json.dumps(dict(self.ROW, current=False)).encode()
+            for error in ("read", "replace", "fsync", b"private-broken-line", b"{}", b"\xff", mixed):
+                with self.subTest(error=error):
+                    before = original + (error + b"\n" if isinstance(error, bytes) else b"")
+                    path.write_bytes(before)
+                    failure = contextlib.nullcontext()
+                    if error == "read":
+                        failure = patch.object(Path, "read_text", side_effect=PermissionError)
+                    elif error in ("replace", "fsync"):
+                        failure = patch.object(os, error, side_effect=OSError)
+                    with failure, self.assertRaises(PermissionError if error == "read" else OSError) as caught:
+                        worth.keep_closed([new], now, 0)
+                    self.assertNotIn("private-broken-line", str(caught.exception))
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(set(path.parent.iterdir()), {path, lock, unrelated})
+                    self.assertEqual(lock.stat().st_ino, inode)
+                    with lock.open("r+") as stream:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path.write_bytes(original)
+            self.assertEqual(worth.keep_closed([new], now, 0), [new])
+            self.assertEqual(self.saved_windows(), [dict(new, v=worth.METHOD)])
 
     def test_a_segment_takes_the_plan_seen_in_it(self):
         plans = [(100.0, "Max 5x"), (480.0, "Max 5x"), (500.0, "Max 20x")]
