@@ -17,10 +17,12 @@ and other machines spend the same limits unseen, so the estimates run low.
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
 from bisect import bisect_right
 from datetime import datetime, timedelta, timezone
@@ -586,36 +588,154 @@ def windows_path():
     return data_dir() / "windows.jsonl"
 
 
-def keep_closed(rows, now, horizon):
-    """The measured rows plus those kept of windows the index no longer reaches; closed ones are saved.
+_windows_lock = threading.Lock()
 
-    The index holds 90 days. A window is measured anew while all of it lies within the
-    index and remembered afterwards: windows.jsonl has every closed segment as it was
-    last measured, so the weeks stay in the tables for good.
-    """
-    def key(row):
-        return row["email"], row["window"], row["resets_at"], row["segment"]
-    path, measured, old = windows_path(), {key(row) for row in rows}, []
+
+def _observed_usd(row):
+    # The output fit changes as replies age out, even when the transcripts are intact.
+    spent = row["spent"]
+    return spent["usd"] - spent.get("usd_guessed", 0.0)
+
+
+def _prefer_fresh(saved, fresh):
+    if not fresh.get("full"):
+        return False
+    if not saved.get("full"):
+        return True
+    old, new = _observed_usd(saved), _observed_usd(fresh)
+    if new + 1e-9 < old:
+        return False
+    if new <= old + 1e-9 and saved["method"] == "упор" and fresh["method"] != "упор":
+        return False
+    return True
+
+
+def _window_groups(rows):
+    groups = {}
+    for row in rows:
+        key = row["email"], row["window"], row["resets_at"]
+        segments = groups.setdefault(key, {})
+        n = row["segment"]
+        if n not in segments or _prefer_fresh(segments[n], row):
+            segments[n] = row
+    return groups
+
+
+def _read_windows(path):
     try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        lines = []
-    for line in lines:
-        try:
+        lines = path.read_text(encoding="utf-8").split("\n")
+        rows = []
+        for line in lines:
+            if not line.strip():
+                continue
             row = json.loads(line)
-            if row["resets_at"] - SPAN.get(row["window"], WEEK) < horizon and key(row) not in measured:
-                flags = row["flags"] + ["прежний метод"] * (row.get("v") != METHOD and "прежний метод" not in row["flags"])
-                old.append(dict(row, archived=True, current=False, flags=flags))
-        except (ValueError, KeyError, TypeError):
-            continue
-    closed = [dict(row, v=METHOD) for row in rows if row["resets_at"] < now and row["full"]]
-    if closed or old:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as stream:
-            for row in old + closed:
-                stream.write(json.dumps({k: v for k, v in row.items() if k != "archived"}, ensure_ascii=False) + "\n")
-        os.replace(stream.name, path)
-    return sorted(old + rows, key=lambda row: (row["resets_at"], row["email"], row["window"], row["segment"]))
+            if not (isinstance(row["email"], str) and isinstance(row["window"], str)
+                    and isinstance(row["segment"], int) and isinstance(row["of"], int)
+                    and 1 <= row["segment"] <= row["of"] and isinstance(row["from_kind"], str)
+                    and isinstance(row["method"], str) and isinstance(row["flags"], list)
+                    and isinstance(row["full"], dict) and row["full"]
+                    and all(math.isfinite(x) for x in (row["resets_at"], row["from"], row["until"], _observed_usd(row)))):
+                raise ValueError
+            rows.append(row)
+        groups = _window_groups(rows)
+        if any(len({row["of"] for row in group.values()}) != 1 for group in groups.values()):
+            raise ValueError
+        return groups
+    except FileNotFoundError:
+        return {}
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        # Even one skipped record would be lost on the next replace.
+        raise OSError("повреждён windows.jsonl") from None
+
+
+def _boundary(row):
+    return row["from"], row["from_kind"]
+
+
+def _complete_split(saved, fresh):
+    """A finer partition must account for the whole window, including known restarts."""
+    parts = [fresh[n] for n in sorted(fresh)]
+    for i, row in enumerate(parts):
+        end = parts[i + 1]["from"] if i + 1 < len(parts) else row["resets_at"]
+        if (row["segment"] != i + 1 or row["of"] != len(parts) or not row.get("full")
+                or row["from_kind"] != ("restart" if i else "reset")
+                or not row["from"] < row["until"] <= end):
+            return False
+    return (set(map(_boundary, saved.values())) <= set(map(_boundary, parts))
+            and sum(map(_observed_usd, parts)) + 1e-9 >= sum(map(_observed_usd, saved.values())))
+
+
+def _merge_window(saved, fresh):
+    """Return preserved and newly measured segments. Segment numbers can change after a restart."""
+    if not saved or not fresh:
+        return saved, fresh
+    count = next(iter(saved.values()))["of"]
+    if (any(r["of"] != count for r in fresh.values())
+            or any(_boundary(saved[n]) != _boundary(fresh[n]) for n in saved.keys() & fresh.keys())):
+        if len(fresh) > count and _complete_split(saved, fresh):
+            return {}, fresh
+        return saved, {}
+    measured = {n: row for n, row in fresh.items() if n not in saved or _prefer_fresh(saved[n], row)}
+    return {n: row for n, row in saved.items() if n not in measured}, measured
+
+
+def _window_order(row):
+    return row["resets_at"], row["email"], row["window"], row["segment"]
+
+
+def _write_windows(path, rows):
+    stream = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    tmp = Path(stream.name)
+    try:
+        with stream:
+            os.fchmod(stream.fileno(), 0o600)
+            for row in sorted(rows, key=_window_order):
+                record = {k: v for k, v in row.items() if k != "archived"}
+                stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    except ValueError:
+        raise OSError("не удалось закодировать windows.jsonl") from None
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def keep_closed(rows, now, horizon):
+    """Keep closed measurements even if a rebuilt index lost some transcripts within its horizon."""
+    path = windows_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    visible, closed = [], []
+    # The data file changes inodes on replace. All readers and writers lock the same sidecar.
+    lock = path.with_name(path.name + ".lock")
+    with _windows_lock, os.fdopen(os.open(lock, os.O_CREAT | os.O_RDWR, 0o600), "r+b") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        stored, measured = _read_windows(path), _window_groups(rows)
+        for key in stored.keys() | measured.keys():
+            saved, fresh = stored.get(key, {}), measured.get(key, {})
+            if key[2] >= now:
+                # A later process can already have closed this window.
+                visible.extend(fresh.values())
+                closed.extend(saved.values())
+                continue
+            saved, fresh = _merge_window(saved, fresh)
+            visible.extend(fresh.values())
+            closed.extend(dict(row, v=METHOD) for row in fresh.values() if row.get("full"))
+            closed.extend(saved.values())
+            for row in saved.values():
+                flags = list(row["flags"])
+                if row.get("v") != METHOD and "прежний метод" not in flags:
+                    flags.append("прежний метод")
+                kept = dict(row, current=False, flags=flags)
+                kept.pop("archived", None)
+                if row["resets_at"] - SPAN.get(row["window"], WEEK) < horizon:
+                    kept["archived"] = True
+                visible.append(kept)
+        if closed:
+            _write_windows(path, closed)
+    return sorted(visible, key=_window_order)
 
 
 def measure(accounts, now=None):
