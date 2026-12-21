@@ -4,7 +4,7 @@
 Единый список cswap, CodexBar и профилей Codex из Orca.
 Даты подписок: данные входа Codex и отдельно подтверждённые даты Claude и Antigravity.
 
-  python3 watch.py            # живой экран: ↑↓ Enter — переключить Claude, r — обновить, q — выход
+  python3 watch.py            # ↑↓ Enter — переключить Claude или Codex в T3, + — добавить Codex
   python3 watch.py --once     # один кадр и выход (годится для скриптов)
   python3 watch.py --stats    # статистика: сколько стоят 1% и 100% окон Claude, по неделям
 
@@ -32,8 +32,15 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from metadata import (antigravity_signins, claude_plans, discover_codex, load_subscriptions,
-                      parse_date, save_subscription)
+import codex_t3
+from metadata import (
+    antigravity_signins,
+    claude_plans,
+    discover_codex,
+    load_subscriptions,
+    parse_date,
+    save_subscription,
+)
 from stats import TABS, as_json, report, screen
 from worth import cache_dir, measure, observe
 
@@ -62,10 +69,12 @@ ORANGE = "\033[38;5;214m"
 CYAN = "\033[36m"
 SELECT = "\033[48;5;237m"
 ACTIVE = "  ● активный"
+ACTIVE_T3 = "  ● T3"
 CODEX_DOWN = "CodexBar не отвечает (codexbar usage)"
 KEYS = {"\x1b[A": "up", "\x1bOA": "up", "\x1b[B": "down", "\x1bOB": "down",
         "\x1b[C": "right", "\x1bOC": "right", "\x1b[D": "left", "\x1bOD": "left",
         "s": "stats", "S": "stats", "ы": "stats", "Ы": "stats",
+        "+": "add", "c": "codex", "C": "codex", "с": "codex", "С": "codex",
         "\r": "enter", "\n": "enter", "\x1b": "escape",
         "r": "refresh", "R": "refresh", "к": "refresh", "К": "refresh",
         "q": "quit", "Q": "quit", "й": "quit", "Й": "quit"}
@@ -207,10 +216,42 @@ def codex_error(error):
     return "CodexBar: не удалось получить лимиты"
 
 
+def codex_key(account):
+    workspace = account.get("account_id")
+    return account["email"].casefold(), workspace if isinstance(workspace, str) else None
+
+
+def mark_codex(accounts, profiles):
+    """Reconcile the selected T3 login independently of cached quota and row order."""
+    known = {p.key: p.active for p in profiles}
+    seen = set()
+    for acc in accounts or []:
+        key = codex_key(acc)
+        acc["switchable"] = key in known and key not in seen
+        acc["active"] = acc["switchable"] and known[key]
+        seen.add(key)
+    return accounts
+
+
+def local_codex(accounts):
+    """Allow selection immediately, including while CodexBar is still polling."""
+    profiles = codex_t3.profiles()
+    rows = list(accounts or [])
+    for p in profiles:
+        if any(codex_key(a) == p.key for a in rows):
+            continue
+        ambiguous = any(a["email"].casefold() == p.email.casefold() for a in rows)
+        rows.append({"provider": "codex", "email": p.email, "account_id": p.account_id,
+                     "label": f"{p.email} · {p.account_id[-6:]}" if ambiguous else p.email,
+                     "windows": [], "fetched_at": None,
+                     "error": "лимиты по workspace не определены" if ambiguous else "загружаю лимиты…"})
+    return mark_codex(rows or None, profiles)
+
+
 def fetch_codex():
-    inventory, homes = discover_codex()
-    # A private per-invocation config adds Orca homes without touching CodexBar
-    # preferences or changing the account used by other running applications.
+    inventory, homes = discover_codex(p.home for p in codex_t3.profiles())
+    # A private per-invocation config adds profile homes without changing
+    # CodexBar preferences or the login of any running application.
     with tempfile.TemporaryDirectory(prefix="limits-") as directory:
         config = Path(directory) / "codexbar.json"
         config.write_text(json.dumps({"version": 1, "providers": [{
@@ -275,7 +316,7 @@ def fetch_codex():
         if item["email"].casefold() not in seen:
             accounts.append(dict(item, provider="codex", active=False, windows=[],
                                  fetched_at=None, error="аккаунт не вернулся из CodexBar"))
-    return accounts or None
+    return mark_codex(accounts or None, codex_t3.profiles())
 
 
 QUOTA_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
@@ -583,7 +624,8 @@ def identity(acc, domain, subscription, now):
     name = acc.get("label") or acc["email"]
     if domain:
         name = re.sub("@" + re.escape(domain), "", name, flags=re.IGNORECASE)
-    rows = [f"{BOLD}{name}{RESET}" + (f"{CYAN}{ACTIVE}{RESET}" if acc["active"] else "")]
+    badge = ACTIVE_T3 if acc["provider"] == "codex" else ACTIVE
+    rows = [f"{BOLD}{name}{RESET}" + (f"{CYAN}{badge}{RESET}" if acc["active"] else "")]
     plan = acc.get("plan") or ""
     if plan:
         rows.append(f"{DIM}{plan[0].upper() + plan[1:]}{RESET}")
@@ -653,10 +695,10 @@ def render(claude, codex, claude_age, codex_age, errors, subscriptions=None, now
               for acc, _ in accounts]
 
     # Columns: slot | account | window label, percent, bar, time to reset | alert.
-    # Room for the active badge on every Claude name keeps the table still after a switch.
+    # Reserve badge space so the usage bars stay still on a switch.
     name_w = max([visible(row) for rows in idents for row in rows]
-                 + [visible(rows[0]) + len(ACTIVE) * (not acc["active"])
-                    for (acc, _), rows in zip(accounts, idents) if acc["provider"] == "claude"], default=0)
+                 + [visible(rows[0]) + (len(ACTIVE) if acc["provider"] == "claude" else len(ACTIVE_T3))
+                    for (acc, _), rows in zip(accounts, idents) if not acc["active"] and choice(acc)], default=0)
     label_w = max((len(w["label"]) for w in windows), default=2)
     reset_w = max((len(countdown(w.get("resets_at"), now)) for w in windows), default=0)
     alert_w = max((visible(alert) for row in alerts for alert in row), default=0)
@@ -665,7 +707,8 @@ def render(claude, codex, claude_age, codex_age, errors, subscriptions=None, now
     bar_w = max(10, min(BAR_WIDTH, width - fixed))
     alerts_inline = fixed + bar_w <= width
 
-    blocks, chosen = [], None
+    blocks: list[list[str]] = []
+    chosen = None
     for (acc, age), rows, account_alerts in zip(accounts, idents, alerts):
         right = []
         for w, alert in zip(acc["windows"], account_alerts):
@@ -678,7 +721,7 @@ def render(claude, codex, claude_age, codex_age, errors, subscriptions=None, now
         if notice:
             right.append(f"{YELLOW}{notice}{RESET}")
         slot = str(acc.get("slot") or "") if acc["provider"] == "claude" else ""
-        if slot and acc.get("slot") == cursor:
+        if cursor is not None and choice(acc) == cursor:
             chosen = len(blocks)
         mark = "▶ " if chosen == len(blocks) else "  "
         blocks.append([
@@ -711,14 +754,20 @@ def render(claude, codex, claude_age, codex_age, errors, subscriptions=None, now
             return line
         return line + " " * gap + f"{DIM}сброс через{RESET}"
 
-    hint = ("↑↓ выбрать · Enter переключить · s статистика · r обновить · q выход" if interactive
-            else "переключить Claude: cswap switch <номер>")
+    hint = ("↑↓ выбрать · Enter переключить · c Codex · + добавить · s статистика · r обновить · q выход"
+            if interactive else "переключить Claude: cswap switch <номер> · добавить Codex: limits --add-codex")
+    if interactive and len(hint) + 2 > width:
+        hint = "↑↓ выбрать · Enter сменить · c Codex · + добавить · s стат · r ↻ · q выход"
+    stamp = f"   ·   обновлено {now.astimezone():%H:%M}"
+    if len(hint) + len(stamp) + 2 > width:
+        stamp = ""
     footer = [""] + [f"  {RED}{e}{RESET}" for e in errors] + ([f"  {status}"] if status else []) + [
-        f"  {DIM}{hint}   ·   обновлено {now.astimezone():%H:%M}{RESET}"]
+        f"  {DIM}{hint}{stamp}{RESET}"]
     # A blank line before every account only when everything still fits on the screen.
     tight = 2 * len(groups) - 1 + sum(map(len, blocks)) + len(footer)
     spacious = tight + len(blocks) < size.lines
-    lines, i = [], 0
+    lines: list[str] = []
+    i = 0
     for title, group, _ in groups:
         if lines:
             lines.append("")
@@ -760,15 +809,31 @@ def keys(data):
     return found
 
 
-def move(cursor, key, claude):
-    """The slot selected after an arrow, digit or Esc; None means nothing is selected."""
-    slots = [acc["slot"] for acc in claude or [] if acc.get("slot")]
+def choice(acc):
+    if acc["provider"] == "claude":
+        return acc.get("slot")
+    if acc["provider"] == "codex" and acc.get("switchable"):
+        return codex_key(acc)
+    return None
+
+
+def move(cursor, key, claude, codex=None):
+    """Claude keeps numeric slots. A Codex selection follows the identity across refreshes."""
+    accounts = (claude or []) + (codex or [])
+    slots = [choice(acc) for acc in accounts if choice(acc)]
+    if key == "codex":
+        options = [choice(a) for a in codex or [] if choice(a)]
+        if not options:
+            return None
+        current = next((choice(a) for a in codex or [] if a["active"]), None)
+        start = cursor if cursor in options else current
+        return options[(options.index(start) + 1) % len(options)] if start in options else options[0]
     if key == "escape" or not slots:
         return None
     if key.isdigit():
         return int(key) if int(key) in slots else cursor
     # The first arrow press steps away from the active account.
-    start = cursor if cursor in slots else next((a["slot"] for a in claude if a["active"] and a.get("slot")), None)
+    start = cursor if cursor in slots else next((choice(a) for a in accounts if a["active"] and choice(a)), None)
     if start is None:
         return slots[0]
     step = slots.index(start) + (1 if key == "down" else -1)
@@ -855,20 +920,29 @@ def statistics(args, color):
 
 
 def live(subscriptions, color):
-    """The live screen: sources refresh in the background, keys switch the Claude account or the view."""
+    """Keep usage polling independent of T3 login and account selection."""
     fd = sys.stdin.fileno() if sys.stdin.isatty() else None
     saved = termios.tcgetattr(fd) if fd is not None else None
     if fd is not None:
         tty.setcbreak(fd)
     # Like any full-screen tool: own screen, no cursor; the shell's screen returns on exit.
     sys.stdout.write("\033[?1049h\033[?25l")
+    jobs = {}
+    cancel_login = threading.Event()
     try:
         failed = {"claude": "", "codex": "", "antigravity": "", "observe": "", "stats": ""}
+        data = {"claude": None, "codex": local_codex(load_codex_cache()), "antigravity": load_cache("antigravity")}
         sources = {"claude": (lambda: poll_claude(failed), CLAUDE_EVERY), "codex": (fetch_codex, CODEX_EVERY),
                    "antigravity": (lambda: fetch_antigravity(data["antigravity"]), ANTIGRAVITY_EVERY)}
-        data = {"claude": None, "codex": load_codex_cache(), "antigravity": load_cache("antigravity")}
         fetched = {"claude": 0.0, "codex": 0.0, "antigravity": 0.0}
-        jobs, cursor, note, note_until, refreshing = {}, None, "", 0.0, False
+        cursor, note, note_until, refreshing = None, "", 0.0, False
+        pending = None
+        retry_at, refresh_after_poll = 0.0, False
+
+        def selected():
+            return next((a for name in ("claude", "codex") for a in data[name] or []
+                         if cursor is not None and choice(a) == cursor), None)
+
         # The statistics screen: measured on entry and every few minutes while it is open.
         view, tab, scroll, measured, measured_at = "limits", 0, 0, None, 0.0
         began, drawn_at, drawn_size = time.time(), 0.0, None
@@ -882,6 +956,16 @@ def live(subscriptions, color):
             for name in [name for name, job in jobs.items() if not job["thread"].is_alive()]:
                 job, changed = jobs.pop(name), True
                 result, error = job.get("result"), job.get("error")
+                if name == "add":
+                    note_until = time.time() + 10
+                    if error:
+                        note = f"{YELLOW}{error}{RESET}"
+                    else:
+                        data["codex"] = local_codex(data["codex"])
+                        cursor = result.key
+                        fetched["codex"], refresh_after_poll = 0.0, "codex" in jobs
+                        note = f"Добавлен {result.email}"
+                    continue
                 if name == "switch":
                     # Move the active marker now; asking cswap again at once confirms it.
                     if result and result.get("switched"):
@@ -902,21 +986,32 @@ def live(subscriptions, color):
                     failed[name] = "" if error is None else str(error) if isinstance(error, FetchError) \
                         else f"{'claude-swap' if name == 'claude' else 'Antigravity'}: {error}"
                 data[name] = merge_last_good(data[name], result)
-                if name == "codex" and result is not None:
-                    save_codex_cache(data["codex"])
+                if name == "codex":
+                    data[name] = local_codex(data[name])
+                    if refresh_after_poll:
+                        fetched[name], refresh_after_poll = 0.0, False
+                    if result is not None:
+                        save_codex_cache(data["codex"])
                 if name == "antigravity" and result is not None:
                     save_antigravity_cache(data["antigravity"])
             refreshing = refreshing and any(name in jobs for name in sources)
 
-            ready = select.select([fd], [], [], 0.2)[0] if fd is not None else time.sleep(0.2)
-            pressed = os.read(fd, 64) if ready else None
+            ready = select.select([fd] if fd is not None else [], [], [], 0.2)[0]
+            pressed = os.read(ready[0], 64) if ready else None
             if pressed == b"":
                 return 0  # the terminal is gone
             for key in keys(pressed) if pressed else []:
                 changed = True
-                target = next((a for a in data["claude"] or [] if a.get("slot") == cursor), None)
+                target = selected()
                 if key == "quit":
                     return 0
+                if pending or "add" in jobs:
+                    if key == "escape":
+                        if "add" in jobs:
+                            cancel_login.set()
+                        pending = None
+                        cursor, note, note_until = None, "Отменено", time.time() + 4
+                    continue
                 if view == "stats":
                     if key in ("stats", "escape"):
                         view = "limits"
@@ -935,26 +1030,52 @@ def live(subscriptions, color):
                     continue
                 elif key == "refresh":
                     fetched, refreshing = dict.fromkeys(fetched, 0.0), True
+                    data["codex"] = local_codex(data["codex"])
+                elif key == "add" and "switch" not in jobs:
+                    cancel_login.clear()
+                    jobs["add"] = background(lambda: codex_t3.add(cancel_login))
+                    cursor, note, note_until = None, "Выбери другой аккаунт в браузере · Esc — отмена", float("inf")
                 elif key == "enter" and target and "switch" not in jobs:
                     if target["active"]:
                         cursor, note, note_until = None, f"{short_name(target)} уже активный", time.time() + 5
+                    elif target["provider"] == "codex":
+                        previous = next((choice(a) for a in data["codex"] if a["active"]), None)
+                        pending, retry_at, cursor = (codex_key(target), previous), 0.0, None
                     else:
                         jobs["switch"] = background(lambda slot=cursor: switch_account(slot))
                         note, note_until = f"переключаю на {cursor} {short_name(target)}…", float("inf")
                 elif key != "enter":
-                    cursor = move(cursor, key, data["claude"])
+                    cursor = move(cursor, key, data["claude"], data["codex"])
+                    if key == "codex" and cursor is None:
+                        note, note_until = "Нет входов Codex для T3 · + добавить", time.time() + 6
+
+            if pending and time.monotonic() >= retry_at:
+                changed = True
+                try:
+                    switched = codex_t3.switch(*pending)
+                except codex_t3.Busy as error:
+                    note = f"{error} · Esc — отмена · затем T3 → {pending[0][0]}"
+                    retry_at, note_until = time.monotonic() + 1, float("inf")
+                except (OSError, codex_t3.ProfileError) as error:
+                    pending, note, note_until = None, f"{RED}{error}{RESET}", time.time() + 10
+                else:
+                    pending, note, note_until = None, f"{GREEN}✓ T3 → {switched.email}{RESET}", time.time() + 8
 
             size = shutil.get_terminal_size()
             if data["claude"] is None and "claude" in jobs and time.time() - began < 1:
                 continue  # cswap answers in a moment; do not flash an empty screen
             if not (changed or size != drawn_size or time.time() - drawn_at >= 10):
                 continue
-            target = next((a for a in data["claude"] or [] if a.get("slot") == cursor), None)
+            # A second limits window or T3 itself may have selected a different login.
+            data["codex"] = local_codex(data["codex"])
+            target = selected()
             loading = [title for name, title in (("codex", "Codex"), ("antigravity", "Antigravity"))
                        if data[name] is None and name in jobs]
             if target and "switch" not in jobs:
+                switch_to = (f"T3 → {target.get('label') or target['email']}" if target["provider"] == "codex" else
+                             f"переключиться на {cursor} {short_name(target)}")
                 status = (f"{short_name(target)} уже активный · Esc — отмена" if target["active"] else
-                          f"Enter — переключиться на {cursor} {short_name(target)} · Esc — отмена")
+                          f"Enter — {switch_to} · Esc — отмена")
             elif note and time.time() < note_until:
                 status = note
             elif refreshing:
@@ -984,7 +1105,10 @@ def live(subscriptions, color):
             sys.stdout.flush()
             drawn_at, drawn_size = time.time(), size
     finally:
-        if fd is not None:
+        if "add" in jobs:
+            cancel_login.set()
+            jobs["add"]["thread"].join(timeout=2)
+        if fd is not None and saved is not None:
             termios.tcsetattr(fd, termios.TCSADRAIN, saved)
         # An empty title hands the tab back to the shell's own title.
         sys.stdout.write("\033[?25h\033[?1049l\033]2;\007")
@@ -993,6 +1117,9 @@ def live(subscriptions, color):
 
 def main():
     parser = argparse.ArgumentParser(description="Лимиты и подписки Claude + Codex (включая профили Orca) + Antigravity")
+    codex = parser.add_mutually_exclusive_group()
+    codex.add_argument("--add-codex", action="store_true", help="войти в новый аккаунт Codex для T3 через браузер")
+    codex.add_argument("--switch-codex", metavar="EMAIL", help="переключить свободный T3 на указанный аккаунт Codex")
     parser.add_argument("--once", action="store_true", help="один кадр и выход")
     parser.add_argument("--json", action="store_true", help="один снимок JSON")
     parser.add_argument("--no-color", action="store_true", help="без ANSI-цветов")
@@ -1008,6 +1135,28 @@ def main():
                         help="собрать токены Claude и Codex по дням за всё время в ~/.local/share/limits/history "
                              "(запускать перед тем, как уносить старые стенограммы)")
     args = parser.parse_args()
+    if args.add_codex or args.switch_codex is not None:
+        if args.once or args.json or args.stats or args.observe or args.history or args.set_subscription:
+            parser.error("Вход и переключение Codex запускаются отдельной командой")
+        try:
+            if args.add_codex:
+                print("Выбери другой аккаунт в браузере. Ctrl+C — отмена.", flush=True)
+                profile = codex_t3.add()
+                print(f"Добавлен {profile.email}. В limits нажми c и Enter для переключения.")
+            else:
+                profiles = codex_t3.Settings.load().profiles()
+                matches = [p for p in profiles if p.email.casefold() == args.switch_codex.casefold()]
+                if len(matches) != 1:
+                    raise codex_t3.ProfileError("Нужен один профиль с таким адресом. Добавить — limits --add-codex")
+                previous = next((p.key for p in profiles if p.active), None)
+                selected = codex_t3.switch(matches[0].key, previous)
+                print(f"Codex в T3 → {selected.email}")
+            return 0
+        except (codex_t3.ProfileError, OSError) as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        except KeyboardInterrupt:
+            return 130
     if args.history:
         from history import build
         return build()
