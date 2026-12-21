@@ -4,6 +4,7 @@ import fcntl
 import json
 import multiprocessing
 import os
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -13,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+import codex_t3
 import metadata
 import stats
 import watch
@@ -1015,6 +1017,90 @@ class Statistics(unittest.TestCase):
         self.assertEqual(stats.model_shares({"claude-fable-5-1": 11.0, "claude-opus-5-5": 88.5, "claude-haiku-4-5": 0.5}),
                          "Opus 5.5 88% · Fable 5.1 11%")
         self.assertEqual(stats.model_shares({"claude-opus-5-5": 3.0}), "Opus 5.5")
+
+
+class CodexProfiles(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        env = patch.dict(os.environ, {"HOME": str(root), "T3CODE_HOME": str(root / ".t3")}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        shared = root / ".t3/codex-home"
+        shared.mkdir(parents=True)
+        self.original = root / ".codex/auth.json"
+        self.extra = root / ".t3/limits/codex/profile-extra"
+        for home, email, workspace in [(self.original.parent, "one@example.com", "first"),
+                                       (self.extra, "two@example.com", "second")]:
+            write_auth(home, email, account_id=workspace)
+            path = home / "auth.json"
+            data = json.loads(path.read_text())
+            data["tokens"].update(access_token="test-only", refresh_token="test-only")
+            path.write_text(json.dumps(data))
+        (shared / "auth.json").symlink_to(self.original)
+        self.settings = root / ".t3/userdata/settings.json"
+        self.settings.parent.mkdir()
+        provider = {"driver": "codex", "config": {"homePath": str(shared), "launchArgs": "-c test=true"}}
+        self.settings.write_text(json.dumps({"providerInstances": {"codex": provider}, "favorites": ["test"]}))
+        self.db = sqlite3.connect(self.settings.with_name("statev2.sqlite"))
+        self.addCleanup(self.db.close)
+        self.db.execute("CREATE TABLE orchestration_v2_projection_runs (provider, provider_instance_id, status)")
+        self.first, self.second = codex_t3.profiles()
+
+    def test_round_trip_preserves_shared_login_history_and_unrelated_settings(self):
+        before = json.loads(self.settings.read_text())
+        original = self.original.read_bytes()
+        self.db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('codex', 'other', 'running')")
+        self.db.commit()
+        rows = watch.local_codex([])
+        chosen = watch.move(None, "codex", Live.CLAUDE, rows)
+        self.assertEqual(chosen, self.second.key)
+        self.assertEqual(watch.choice(rows[1]), chosen)
+        self.assertNotIn("test-only", json.dumps(rows))
+        codex_t3.switch(chosen, self.first.key)
+        self.assertEqual(codex_t3.Settings.load().selected, self.extra)
+        self.assertEqual([a["active"] for a in watch.local_codex(rows[::-1])], [True, False])
+        self.assertTrue((self.first.home / "auth.json").is_symlink())
+        self.assertEqual(self.original.read_bytes(), original)
+        codex_t3.switch(self.first.key, self.second.key)
+        self.assertEqual(json.loads(self.settings.read_text()), before)
+        self.assertEqual(self.settings.stat().st_mode & 0o777, 0o600)
+
+    def test_busy_or_replaced_login_cannot_redirect_a_pending_switch(self):
+        before = self.settings.read_bytes()
+        self.db.execute("INSERT INTO orchestration_v2_projection_runs VALUES ('codex', 'codex', 'running')")
+        self.db.commit()
+        with self.assertRaises(codex_t3.Busy):
+            codex_t3.switch(self.second.key, self.first.key)
+        self.db.execute("UPDATE orchestration_v2_projection_runs SET status='completed'")
+        self.db.commit()
+        path = self.extra / "auth.json"
+        data = json.loads(path.read_text())
+        data["tokens"]["account_id"] = "other-workspace"
+        path.write_text(json.dumps(data))
+        with self.assertRaises(codex_t3.ProfileError):
+            codex_t3.switch(self.second.key, self.first.key)
+        self.assertEqual(self.settings.read_bytes(), before)
+
+    def test_history_conflict_does_not_activate_the_broken_shadow_home(self):
+        before = self.settings.read_bytes()
+        (self.extra / "sessions").mkdir()
+        with self.assertRaises(codex_t3.ProfileError):
+            codex_t3.switch(self.second.key, self.first.key)
+        self.assertEqual(self.settings.read_bytes(), before)
+        self.assertFalse((self.extra / "sessions").is_symlink())
+
+    def test_concurrent_t3_settings_write_survives(self):
+        changed = json.loads(self.settings.read_text())
+        changed["favorites"].append("another")
+        def concurrent_update():
+            self.settings.write_text(json.dumps(changed))
+
+        with patch.object(codex_t3.Settings, "require_idle", side_effect=concurrent_update), \
+                self.assertRaises(codex_t3.ProfileError):
+            codex_t3.switch(self.second.key, self.first.key)
+        self.assertEqual(json.loads(self.settings.read_text()), changed)
 
 
 class Live(unittest.TestCase):

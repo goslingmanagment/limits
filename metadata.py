@@ -37,7 +37,7 @@ def claims_from_token(token):
         return {}
 
 
-def codex_identity(home, saved=None):
+def codex_identity(home, saved=None, *, require_login=False):
     """Project only identity and dated subscription claims from the local ID token.
 
     These are cached login metadata, not a fresh billing API verification.
@@ -57,6 +57,14 @@ def codex_identity(home, saved=None):
         return None
     account_id = (saved.get("workspaceAccountID") or tokens.get("account_id")
                   or auth.get("chatgpt_account_id") or saved.get("providerAccountID"))
+    identity_matches = (email == claims.get("email")
+                        and account_id == auth.get("chatgpt_account_id"))
+    # A display-only CodexBar record must never become a T3 switch target.
+    if require_login and (not identity_matches or data.get("auth_mode", "chatgpt") != "chatgpt"
+                          or not isinstance(email, str) or not email.isprintable() or "@" not in email
+                          or not all(isinstance(tokens.get(k), str) and tokens[k]
+                                     for k in ("account_id", "access_token", "id_token", "refresh_token"))):
+        return None
     item = {
         "email": email,
         "account_id": account_id,
@@ -64,8 +72,6 @@ def codex_identity(home, saved=None):
         "subscription": None,
     }
     until = auth.get("chatgpt_subscription_active_until")
-    identity_matches = (email == claims.get("email")
-                        and account_id == auth.get("chatgpt_account_id"))
     if identity_matches and parse_date(until):
         item["subscription"] = {
             "until": until, "kind": "period", "source": "вход Codex",
@@ -82,8 +88,8 @@ def codexbar_config_path():
     return legacy if legacy.exists() else xdg / "codexbar/config.json"
 
 
-def discover_codex():
-    """Union system, CodexBar and Orca identities; add only missing profile homes.
+def discover_codex(t3_homes=()):
+    """Union system, T3, CodexBar and Orca identities; add only missing profile homes.
 
     Deduplication needs both email and provider workspace ID, never email alone.
     The returned supplemental paths go into a temporary CodexBar config.
@@ -118,6 +124,8 @@ def discover_codex():
     for account in saved.get("accounts", []) if isinstance(saved, dict) else []:
         if account.get("managedHomePath"):
             add(account["managedHomePath"], "CodexBar", account)
+    for home in t3_homes:
+        add(home, "T3", supplement=True)
     config = read_json(codexbar_config_path())
     for provider in config.get("providers", []) if isinstance(config, dict) else []:
         if provider.get("id") == "codex":
